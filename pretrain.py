@@ -514,6 +514,8 @@ def main(args: argparse.Namespace) -> None:
                     "train/epoch": (epoch-1) + (batch_idx + 1) / len(train_loader),
                     "train/lr": optimizer.param_groups[0]["lr"],
                     "train/imgs_per_sec": imgs_per_sec,
+                    "train/gpu_mem_gb": torch.cuda.max_memory_allocated() / 2**30
+                    if torch.cuda.is_available() else 0.0,
                     "train/loss": loss.item(),
                     "train/pred_loss": pred_loss.item(),
                     "train/var_loss": var_loss.item(),
@@ -538,6 +540,7 @@ def main(args: argparse.Namespace) -> None:
                     f" Batch [{batch_idx + 1}/{len(train_loader)}]"
                     f" LR: {optimizer.param_groups[0]['lr']:.6f}"
                     f" Img/s: {imgs_per_sec:.0f}"
+                    f" Mem: {_train_metrics['train/gpu_mem_gb']:.1f}GB"
                     f" Loss: {loss.item():.4f}"
                     f" Pred Loss: {pred_loss.item():.4f}"
                     f" Var Loss: {var_loss.item():.4f}"
