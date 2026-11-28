@@ -34,7 +34,10 @@
 set -euo pipefail
 
 REPO=$HOME/Codes/improved-vision-encoders
-PY=$HOME/miniconda3/envs/rl/bin/python
+# Env dl: Python 3.12, torch 2.13+cu129 (driver is CUDA 12.8; this build runs
+# on it), built with uv. Not rl: its torch 2.7.1 has no grouped_mm and its
+# compiler crashes on this model.
+PY=$HOME/miniconda3/envs/dl/bin/python
 TAR=/scratch/$USER/imagenet-540k-1k.tar
 LOCAL=/tmp/$USER/ive_data
 DATA=$LOCAL/imagenet-540k-1k
