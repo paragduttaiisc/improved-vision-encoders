@@ -1,3 +1,4 @@
+import copy
 import math
 import os
 import time
@@ -17,6 +18,7 @@ from dataloader import get_robot_dataloaders, get_imagenet_dataloaders,\
     load_norm_stats, normalize_batch
 from losses import variance_loss_fn, sliced_wasserstein_loss_fn
 from tracking import DEFAULT_EXPERIMENT, DEFAULT_URI, MLflowLogger
+from jepa import Predictor, ema_momentum, ema_update, jepa_targets, sample_masks
 
 
 def _raw_module(model):
@@ -220,6 +222,29 @@ def _resume_from_checkpoint(ckpt_dir, args, encoder, decoder, probe,
     print(f"[resume] checkpoint {ckpt_dir} loaded successfully")
 
 
+def _jepa_step(args, encoder, predictor, target_encoder, patches):
+    """One JEPA forward. Returns (pred_loss, context latents, router loss,
+    probe features from the EMA target encoder)."""
+    B, N, _ = patches.shape
+    with torch.no_grad():
+        t_out, _ = target_encoder(patches)
+    m = args.jepa_n_masks
+    n_ctx = max(1, round(N * args.jepa_ctx_ratio))
+    n_tgt = max(1, round((N - n_ctx) * args.jepa_tgt_ratio))
+    ids_ctx, ids_tgt = sample_masks(
+        B * m, args.image_size // args.patch_size, n_ctx, n_tgt,
+        args.jepa_ctx_blocks, patches.device)
+    ctx_in = patches.repeat(m, 1, 1) if m > 1 else patches
+    latents, router_loss = encoder(ctx_in, ids_ctx)
+    pred = predictor(latents, ids_ctx, ids_tgt)
+    tgt = jepa_targets(t_out.repeat(m, 1, 1) if m > 1 else t_out, ids_tgt)
+    if args.jepa_loss == "smooth_l1":
+        pred_loss = F.smooth_l1_loss(pred.float(), tgt)
+    else:
+        pred_loss = F.mse_loss(pred.float(), tgt)
+    return pred_loss, latents, router_loss, t_out.mean(dim=1).detach()
+
+
 def main(args: argparse.Namespace) -> None:
     set_seed(args.seed)
     torch.set_float32_matmul_precision('medium')
@@ -269,7 +294,15 @@ def main(args: argparse.Namespace) -> None:
         enabled=accelerator.is_main_process)
 
     encoder = Encoder(args)
-    decoder = Decoder(args)
+    target_encoder = None
+    if args.objective == "jepa":
+        # "decoder" is the latent predictor; the target encoder is an EMA
+        # copy of the encoder (no gradients, never in train mode).
+        decoder = Predictor(args)
+        target_encoder = copy.deepcopy(encoder).requires_grad_(False).eval()
+        target_encoder.compile()
+    else:
+        decoder = Decoder(args)
     encoder.compile()
     decoder.compile()
     
@@ -382,6 +415,19 @@ def main(args: argparse.Namespace) -> None:
                 probe_optimizer, train_loader, val_loader)
     # Checkpoint file order: model = encoder, model_1 = decoder, model_2 = probe.
     ckpt_models = [encoder, decoder] + ([probe] if probe is not None else [])
+    online_raw = target_raw = None
+    momentum = 0.0
+    if target_encoder is not None:
+        # Start the EMA target from the (possibly resumed) online weights.
+        online_raw = _raw_module(accelerator.unwrap_model(encoder))
+        target_raw = _raw_module(target_encoder)
+        target_encoder.to(accelerator.device)
+        target_raw.load_state_dict(online_raw.state_dict())
+        # JEPA checkpoints: model = EMA target encoder (the one to evaluate
+        # and use downstream; test.py / --resume read it), model_1 =
+        # predictor, model_2 = probe (if any), last = online encoder.
+        ckpt_models = [target_encoder] + ckpt_models[1:] + [encoder]
+    ema_total_steps = args.num_epochs * steps_per_epoch
 
     if is_robot:
         norm_mean_dev = norm_mean.to(accelerator.device)
@@ -400,21 +446,26 @@ def main(args: argparse.Namespace) -> None:
                 imgs = normalize_batch(imgs, labels,
                                        norm_mean_dev, norm_std_dev)
             patches = patchify(imgs, args.patch_size)
-            
             B, N, _ = patches.shape
-            noise = torch.rand(B, N, device=accelerator.device)
-            ids_shuffle = noise.argsort(dim=1)
-            ids_keep = ids_shuffle[:, :N // 4]
-            ids_restore = ids_shuffle.argsort(dim=1)
-            
-            latents, router_loss = encoder(patches, ids_keep)
-            reconstructed, _ = decoder(latents, ids_restore)
-            
-            pred_loss = F.mse_loss(
-                reconstructed, patches, reduction='none').mean(-1)
-            mask = torch.ones(B, N, device=accelerator.device)
-            mask.scatter_(1, ids_keep, 0.)
-            pred_loss = (pred_loss * mask).sum() / mask.sum()
+
+            features = None  # probe input when the objective provides it
+            if args.objective == "jepa":
+                pred_loss, latents, router_loss, features = _jepa_step(
+                    args, encoder, decoder, target_encoder, patches)
+            else:
+                noise = torch.rand(B, N, device=accelerator.device)
+                ids_shuffle = noise.argsort(dim=1)
+                ids_keep = ids_shuffle[:, :N // 4]
+                ids_restore = ids_shuffle.argsort(dim=1)
+
+                latents, router_loss = encoder(patches, ids_keep)
+                reconstructed, _ = decoder(latents, ids_restore)
+
+                pred_loss = F.mse_loss(
+                    reconstructed, patches, reduction='none').mean(-1)
+                mask = torch.ones(B, N, device=accelerator.device)
+                mask.scatter_(1, ids_keep, 0.)
+                pred_loss = (pred_loss * mask).sum() / mask.sum()
             var_loss = variance_loss_fn(latents)
             sw_loss = sliced_wasserstein_loss_fn(latents)
             loss = (
@@ -431,20 +482,26 @@ def main(args: argparse.Namespace) -> None:
                 list(encoder.parameters()) + list(decoder.parameters()), 1.0)
             optimizer.step()
             scheduler.step()
+            global_step = (epoch - 1) * len(train_loader) + batch_idx
+            if target_raw is not None and online_raw is not None:
+                momentum = ema_momentum(global_step, ema_total_steps,
+                                        args.ema_start, args.ema_end)
+                ema_update(target_raw, online_raw, momentum)
 
             if not args.no_probe:
-                encoder.eval()
-                with torch.no_grad():
-                    latents, _ = encoder(patches)
-                    features = latents.mean(dim=1).detach()
-                encoder.train()
+                if features is None:
+                    # MAE: one extra full-image encoder forward for the probe.
+                    encoder.eval()
+                    with torch.no_grad():
+                        latents, _ = encoder(patches)
+                        features = latents.mean(dim=1).detach()
+                    encoder.train()
                 logits = probe(features)
                 probe_loss = F.cross_entropy(logits, labels)
                 probe_optimizer.zero_grad()
                 accelerator.backward(probe_loss)
                 probe_optimizer.step()
 
-            global_step = (epoch - 1) * len(train_loader) + batch_idx
             # Metrics are read back (.item(): a host sync each) and logged
             # only every log_interval steps, not on every step.
             if batch_idx % args.log_interval == 0:
@@ -464,6 +521,8 @@ def main(args: argparse.Namespace) -> None:
                     "train/router_loss": router_loss.item() if router_loss is not None else 0.0,
                     **_expert_logs(accelerator.unwrap_model(encoder)),
                 }
+                if target_encoder is not None:
+                    _train_metrics["train/ema_momentum"] = momentum
                 _probe_str = ""
                 if not args.no_probe:
                     preds = logits.argmax(dim=-1)
@@ -527,13 +586,40 @@ def main(args: argparse.Namespace) -> None:
                     imgs = normalize_batch(imgs, labels,
                                            norm_mean_dev, norm_std_dev)
                 patches = patchify(imgs, args.patch_size)
-                
                 B, N, _ = patches.shape
+
+                if args.objective == "jepa":
+                    # Latent prediction loss + probe on EMA target features;
+                    # no pixels, so no reconstruction metrics.
+                    pred_loss, latents, _, feats = _jepa_step(
+                        args, encoder, decoder, target_encoder, patches)
+                    var_loss = variance_loss_fn(latents)
+                    sw_loss = sliced_wasserstein_loss_fn(latents)
+                    loss = (args.pred_weight * pred_loss
+                            + args.var_weight * var_loss
+                            + args.sw_weight * sw_loss)
+                    if not args.no_probe:
+                        logits = probe(feats)
+                        logits, labels = accelerator.gather_for_metrics(
+                            (logits, labels))
+                        total_correct_1 += \
+                            (logits.argmax(dim=-1) == labels).sum().item()
+                        labels = labels.unsqueeze(-1)
+                        total_correct_5 += \
+                            (logits.topk(5, dim=-1).indices == labels).sum().item()
+                        total_correct_10 += \
+                            (logits.topk(10, dim=-1).indices == labels).sum().item()
+                    total_pred_loss += pred_loss.item()
+                    total_var_loss += var_loss.item()
+                    total_sw_loss += sw_loss.item()
+                    total_loss += loss.item()
+                    continue
+
                 noise = torch.rand(B, N, device=accelerator.device)
                 ids_shuffle = noise.argsort(dim=1)
                 ids_keep = ids_shuffle[:, :N // 4]
                 ids_restore = ids_shuffle.argsort(dim=1)
-                
+
                 latents, _ = encoder(patches, ids_keep)
                 reconstructed, _ = decoder(latents, ids_restore)
                 
@@ -625,11 +711,14 @@ def main(args: argparse.Namespace) -> None:
             "val/var_loss": val_var_loss,
             "val/sw_loss": val_sw_loss,
             "val/loss": val_loss,
-            "val/mse": val_mse,
-            "val/rmse": math.sqrt(val_mse),
-            "val/mae": val_mae,
-            "val/psnr": val_psnr
         }
+        if args.objective == "mae":
+            _val_metrics.update({
+                "val/mse": val_mse,
+                "val/rmse": math.sqrt(val_mse),
+                "val/mae": val_mae,
+                "val/psnr": val_psnr,
+            })
         if not args.no_probe:
             _val_metrics.update({
                 "val/acc@1": correct_1,
@@ -647,10 +736,11 @@ def main(args: argparse.Namespace) -> None:
             f" Average Val Pred Loss: {val_pred_loss:.4f}"
             f" Average Val Var Loss: {val_var_loss:.4f}"
             f" Average Val SW Loss: {val_sw_loss:.4f}"
-            f" Average Val MSE: {val_mse:.6f}"
-            f" Average Val RMSE: {math.sqrt(val_mse):.4f}"
-            f" Average Val MAE: {val_mae:.4f}"
-            f" Average Val PSNR: {val_psnr:.2f} dB")
+            + (f" Average Val MSE: {val_mse:.6f}"
+               f" Average Val RMSE: {math.sqrt(val_mse):.4f}"
+               f" Average Val MAE: {val_mae:.4f}"
+               f" Average Val PSNR: {val_psnr:.2f} dB"
+               if args.objective == "mae" else ""))
         if not args.no_probe:
             accelerator.print(
                 f" Average Val Acc@1: {correct_1:.4f}"
@@ -722,6 +812,23 @@ if __name__ == "__main__":
     parser.add_argument('--save_interval', type=int, default=10)
     parser.add_argument('--save_dir', type=str, default='models')
     parser.add_argument('--output_dir', type=str, default='outputs')
+    parser.add_argument('--objective', type=str, default='mae',
+                        choices=['mae', 'jepa'],
+                        help='mae: pixel reconstruction with a decoder; '
+                             'jepa: latent prediction against an EMA target '
+                             'encoder (see jepa.py)')
+    parser.add_argument('--jepa_ctx_ratio', type=float, default=0.25,
+                        help='fraction of patches the context encoder sees')
+    parser.add_argument('--jepa_tgt_ratio', type=float, default=1.0,
+                        help='fraction of the non-context patches predicted')
+    parser.add_argument('--jepa_ctx_blocks', type=int, default=4,
+                        help='random blocks the context is drawn from')
+    parser.add_argument('--jepa_n_masks', type=int, default=1,
+                        help='context views per image per target pass')
+    parser.add_argument('--jepa_loss', type=str, default='mse',
+                        choices=['mse', 'smooth_l1'])
+    parser.add_argument('--ema_start', type=float, default=0.996)
+    parser.add_argument('--ema_end', type=float, default=1.0)
     parser.add_argument('--grad_comm', type=str, default='bf16',
                         choices=['bf16', 'fp32'],
                         help='DDP gradient all-reduce precision')

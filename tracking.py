@@ -60,7 +60,7 @@ def run_metadata(args: argparse.Namespace, world: int,
            if args.n_experts > 1 else "dense FFN")
     tags = {
         "dataset": dataset,
-        "objective": "mae",
+        "objective": args.objective,
         "encoder": f"{args.n_layers}L-{args.n_embed}d-{args.n_heads}h",
         "ffn": f"{moe} {args.activation}",
         "token_mixer": args.token_mixer,
@@ -72,12 +72,16 @@ def run_metadata(args: argparse.Namespace, world: int,
     }
     if os.environ.get("SLURM_JOB_ID"):
         tags["slurm_job"] = os.environ["SLURM_JOB_ID"]
+    if args.objective == "jepa":
+        tags["jepa_masking"] = (
+            f"ctx {args.jepa_ctx_ratio:g} from {args.jepa_ctx_blocks} blocks, "
+            f"tgt {args.jepa_tgt_ratio:g} of rest, {args.jepa_n_masks} mask(s)")
     if args.resume:
         tags["init_from"] = args.resume
     commit = git_commit()
     if commit:
         tags["mlflow.source.git.commit"] = commit
-    desc = (f"MAE pretraining on {dataset}: {tags['encoder']} encoder, "
+    desc = (f"{args.objective.upper()} pretraining on {dataset}: {tags['encoder']} encoder, "
             f"{tags['ffn']}, {args.token_mixer} mixing, {args.image_size}px, "
             f"global batch {args.batch_size * world} on {world} GPUs, "
             f"{args.num_epochs} epochs, lr {args.lr}.")
