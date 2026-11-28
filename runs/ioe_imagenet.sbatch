@@ -10,6 +10,10 @@
 #   sbatch -N2 -n4 runs/ioe_imagenet.sbatch                # node2+node3 only
 #   sbatch -J name runs/ioe_imagenet.sbatch --lr 1e-4 ...  # extra args override defaults
 #
+# Tracking: MLflow (http://10.192.30.64:5000, experiment improved-vision-encoders);
+# the run name defaults to the Slurm job name (-J); pass --run_name '' to turn
+# it off, or --notes "..." to add to the run description.
+#
 # Data: /scratch is NFS and slow for many small files, so each node unpacks
 # /scratch/$USER/imagenet-540k-1k.tar onto its local NVMe (/tmp) once; later
 # jobs on the same node reuse it. Checkpoints go to /scratch (home is 50 GB).
@@ -38,8 +42,10 @@ OUT=/scratch/$USER/ive/runs/${SLURM_JOB_NAME}-${SLURM_JOB_ID}
 
 cd "$REPO"
 mkdir -p logs "$OUT"
+# node1 has no git binary, so read the commit from .git.
+COMMIT=$("$PY" -c "from tracking import git_commit; print(git_commit()[:7])")
 echo "job $SLURM_JOB_ID on $SLURM_JOB_NODELIST: $SLURM_NTASKS tasks," \
-     "commit $(git rev-parse --short HEAD), $(date -u '+%F %T UTC')"
+     "commit $COMMIT, $(date -u '+%F %T UTC')"
 
 # 1. Stage the dataset on every node (one task per node).
 srun --ntasks="$SLURM_NNODES" --ntasks-per-node=1 bash -c "
@@ -56,7 +62,6 @@ MASTER_ADDR=$(scontrol show hostnames "$SLURM_JOB_NODELIST" | head -n1)
 export MASTER_PORT=$((20000 + SLURM_JOB_ID % 20000))
 export OMP_NUM_THREADS=4
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
-export WANDB_MODE=offline          # compute nodes have no internet
 # ib0 has no IP address, so NCCL's socket bootstrap uses eth1 (1 GbE); the
 # gradient traffic itself still goes over InfiniBand verbs (mlx5_0). Checked
 # 2026-11-28: "NET/IB : Using [0]mlx5_0", 1 GiB bf16 all_reduce over 5 GPUs
@@ -76,4 +81,5 @@ srun --gpu-bind=none --kill-on-bad-exit=1 bash -c '
     --num_epochs 100 --warmup_epochs 10 --last_decay_epoch 90 \
     --log_interval 20 --save_interval 10 \
     --save_dir "$OUT/models" --output_dir "$OUT/outputs" \
+    --run_name "$SLURM_JOB_NAME" \
     "$@"

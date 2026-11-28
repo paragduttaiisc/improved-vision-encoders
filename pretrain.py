@@ -16,6 +16,7 @@ from utils import set_seed, human_readable_numbers as hrn,\
 from dataloader import get_robot_dataloaders, get_imagenet_dataloaders,\
     load_norm_stats, normalize_batch
 from losses import variance_loss_fn, sliced_wasserstein_loss_fn
+from tracking import DEFAULT_EXPERIMENT, DEFAULT_URI, MLflowLogger
 
 
 def _raw_module(model):
@@ -232,20 +233,11 @@ def main(args: argparse.Namespace) -> None:
     accelerator = Accelerator(
         kwargs_handlers=[ddp_kwargs],
         mixed_precision="bf16",
-        log_with="wandb" if args.run_name else None
     )
-
-    if args.run_name:
-        accelerator.init_trackers(
-            project_name="improved-vision-encoders",
-            config=vars(args),
-            init_kwargs={
-                "wandb": {
-                    "entity": "statsml-csa-iisc",
-                    "name": args.run_name,
-                }
-            },
-        )
+    # MLflow on the main process only (needs --run_name; see tracking.py).
+    tracker = MLflowLogger(
+        args, accelerator.num_processes, "robot" if is_robot else "imagenet",
+        enabled=accelerator.is_main_process)
 
     encoder = Encoder(args)
     decoder = Decoder(args)
@@ -450,7 +442,7 @@ def main(args: argparse.Namespace) -> None:
                     _train_metrics["train/probe_acc"] = acc
                     _probe_str = (f" Probe Loss: {probe_loss.item():.4f}"
                                   f" Probe Acc: {acc:.4f}")
-                accelerator.log(_train_metrics, step=global_step)
+                tracker.log(_train_metrics, step=global_step)
                 accelerator.print(
                     f"Epoch [{epoch}/{args.num_epochs}]"
                     f" Batch [{batch_idx + 1}/{len(train_loader)}]"
@@ -471,6 +463,7 @@ def main(args: argparse.Namespace) -> None:
             break
             
         accelerator.wait_for_everyone()
+        ckpt_path = None
         if accelerator.is_main_process and epoch % args.save_interval == 0:
             ckpt_path = f"{args.save_dir}/checkpoint_epoch_{epoch}"
             accelerator.save_state(ckpt_path)
@@ -535,7 +528,8 @@ def main(args: argparse.Namespace) -> None:
                         args.image_size, args.in_channels),
                         mean=s_mean, std=s_std)
                     fig = visualize(targets, masked_inputs, preds)
-                    accelerator.log({"visualization": fig}, step=global_step)
+                    tracker.log_figure(fig, f"recon/epoch_{epoch:03d}.png")
+                    plt.close(fig)
                     # On-disk reconstruction grid: auto-enabled for
                     # --no_probe (robot) runs; opt-in elsewhere.
                     if (args.save_recon or args.no_probe) and args.output_dir:
@@ -611,7 +605,10 @@ def main(args: argparse.Namespace) -> None:
                 "val/acc@5": correct_5,
                 "val/acc@10": correct_10
             })
-        accelerator.log(_val_metrics, step=global_step)
+        tracker.log(_val_metrics, step=global_step)
+        if ckpt_path is not None:
+            # After validation, so this epoch's val metrics are attached.
+            tracker.log_checkpoint(ckpt_path, epoch)
         
         accelerator.print(
             f"Epoch [{epoch}/{args.num_epochs}]"
@@ -637,6 +634,8 @@ def main(args: argparse.Namespace) -> None:
         final_path = f"{args.save_dir}/checkpoint_final"
         accelerator.save_state(final_path)
         accelerator.print(f"[save] final checkpoint -> {final_path}")
+        tracker.log_checkpoint(final_path, args.num_epochs)
+    tracker.close()
     accelerator.end_training()
 
 
@@ -692,7 +691,13 @@ if __name__ == "__main__":
     parser.add_argument('--save_interval', type=int, default=10)
     parser.add_argument('--save_dir', type=str, default='models')
     parser.add_argument('--output_dir', type=str, default='outputs')
-    parser.add_argument('--run_name', type=str, default='')
+    parser.add_argument('--run_name', type=str, default='',
+                        help='MLflow run name; empty = no tracking')
+    parser.add_argument('--mlflow_uri', type=str, default=DEFAULT_URI,
+                        help='MLflow tracking server; empty = no tracking')
+    parser.add_argument('--mlflow_exp', type=str, default=DEFAULT_EXPERIMENT)
+    parser.add_argument('--notes', type=str, default='',
+                        help='free text appended to the MLflow run description')
     parser.add_argument('--resume', type=str, default='',
                         help='accelerate checkpoint dir to continue'
                              ' training from (encoder/decoder/probe '
