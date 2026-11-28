@@ -488,7 +488,14 @@ def main(args: argparse.Namespace) -> None:
                                         args.ema_start, args.ema_end)
                 ema_update(target_raw, online_raw, momentum)
 
-            if not args.no_probe:
+            # The probe trains every --probe_every steps (and on logging
+            # steps, so the logged probe metrics are for this batch). For MAE
+            # each probe step costs a full-image forward (~45% of a step);
+            # JEPA gets its features from the target pass for free.
+            run_probe = (not args.no_probe) and (
+                batch_idx % args.probe_every == 0
+                or batch_idx % args.log_interval == 0)
+            if run_probe:
                 if features is None:
                     # MAE: one extra full-image encoder forward for the probe.
                     encoder.eval()
@@ -526,7 +533,7 @@ def main(args: argparse.Namespace) -> None:
                 if target_encoder is not None:
                     _train_metrics["train/ema_momentum"] = momentum
                 _probe_str = ""
-                if not args.no_probe:
+                if run_probe:
                     preds = logits.argmax(dim=-1)
                     preds, labels = accelerator.gather_for_metrics((preds, labels))
                     acc = (preds == labels).sum().item() / len(labels)
@@ -815,6 +822,9 @@ if __name__ == "__main__":
     parser.add_argument('--save_interval', type=int, default=10)
     parser.add_argument('--save_dir', type=str, default='models')
     parser.add_argument('--output_dir', type=str, default='outputs')
+    parser.add_argument('--probe_every', type=int, default=1,
+                        help='train the online probe every N steps (MAE pays '
+                             'a full-image forward per probe step)')
     parser.add_argument('--objective', type=str, default='mae',
                         choices=['mae', 'jepa'],
                         help='mae: pixel reconstruction with a decoder; '
