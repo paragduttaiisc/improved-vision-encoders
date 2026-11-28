@@ -7,7 +7,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import torch, torch.nn.functional as F, torch.optim as optim
 from accelerate import Accelerator
-from accelerate.utils import DistributedDataParallelKwargs
+from accelerate.utils import DDPCommunicationHookType, DistributedDataParallelKwargs
 from torch.optim.lr_scheduler import LambdaLR
 
 from model import Encoder, Decoder, convert_legacy_moe_state_dict
@@ -101,6 +101,30 @@ def _expert_logs(encoder) -> dict[str, float]:
         logs[f"expert_{i}_tokens"] = stats["num_tokens"][i]
         logs[f"expert_{i}_importance"] = stats["importance"][i]
     return logs
+
+
+def save_bf16_checkpoint(accelerator, path, models) -> None:
+    """Save each model's weights as bf16 safetensors (call on all ranks).
+
+    Same file names as accelerate's save_state (model.safetensors = first
+    model, model_1, model_2, ...), so --resume and test.py read them as
+    before; loading into fp32 parameters upcasts. No optimizer state: --resume
+    never restores the main optimizer anyway (see _resume_from_checkpoint),
+    and dropping it shrinks a checkpoint from ~5.7 GB to ~1 GB.
+    """
+    from safetensors.torch import save_file
+
+    accelerator.wait_for_everyone()
+    if accelerator.is_main_process:
+        os.makedirs(path, exist_ok=True)
+        for i, m in enumerate(models):
+            sd = _raw_module(accelerator.unwrap_model(m)).state_dict()
+            sd = {k: (v.detach().to(torch.bfloat16) if v.is_floating_point()
+                      else v.detach()).contiguous().cpu()
+                  for k, v in sd.items()}
+            name = "model.safetensors" if i == 0 else f"model_{i}.safetensors"
+            save_file(sd, os.path.join(path, name))
+    accelerator.wait_for_everyone()
 
 
 def save_recon_grid(original, masked, reconstruction, out_path, n=12):
@@ -228,7 +252,12 @@ def main(args: argparse.Namespace) -> None:
         # Every parameter gets a gradient each step (the grouped-MoE runs
         # all experts' weights through grouped_mm even with 0 tokens), so
         # DDP does not need the extra unused-parameter graph traversal.
-        find_unused_parameters=False
+        find_unused_parameters=False,
+        # bf16 gradient all-reduce halves DDP traffic (~2 GB fp32 per step
+        # for the 8-expert MoE); weights and optimizer stay fp32. Matters
+        # most across nodes (IOE: ~3.9 GB/s all-reduce bus bandwidth).
+        comm_hook=(DDPCommunicationHookType.BF16 if args.grad_comm == "bf16"
+                   else DDPCommunicationHookType.NO),
     )
     accelerator = Accelerator(
         kwargs_handlers=[ddp_kwargs],
@@ -351,6 +380,8 @@ def main(args: argparse.Namespace) -> None:
             val_loader = accelerator.prepare(
                 encoder, decoder, probe, optimizer,
                 probe_optimizer, train_loader, val_loader)
+    # Checkpoint file order: model = encoder, model_1 = decoder, model_2 = probe.
+    ckpt_models = [encoder, decoder] + ([probe] if probe is not None else [])
 
     if is_robot:
         norm_mean_dev = norm_mean.to(accelerator.device)
@@ -464,10 +495,10 @@ def main(args: argparse.Namespace) -> None:
             
         accelerator.wait_for_everyone()
         ckpt_path = None
-        if accelerator.is_main_process and epoch % args.save_interval == 0:
+        if epoch % args.save_interval == 0:
             ckpt_path = f"{args.save_dir}/checkpoint_epoch_{epoch}"
-            accelerator.save_state(ckpt_path)
-            accelerator.print(f"[save] epoch {epoch} checkpoint -> {ckpt_path}")
+            save_bf16_checkpoint(accelerator, ckpt_path, ckpt_models)
+            accelerator.print(f"[save] epoch {epoch} bf16 checkpoint -> {ckpt_path}")
 
         if args.max_steps:
             # Smoke-test mode: no validation at epoch ends; training goes on
@@ -630,10 +661,10 @@ def main(args: argparse.Namespace) -> None:
     # START cover epochs 1..N-1; this final save covers the end of epoch N.
     # Gated off in smoke-test (--max_steps) mode so a short run does not write
     # a final checkpoint into the model save dir.
-    if accelerator.is_main_process and not args.max_steps:
+    if not args.max_steps:
         final_path = f"{args.save_dir}/checkpoint_final"
-        accelerator.save_state(final_path)
-        accelerator.print(f"[save] final checkpoint -> {final_path}")
+        save_bf16_checkpoint(accelerator, final_path, ckpt_models)
+        accelerator.print(f"[save] final bf16 checkpoint -> {final_path}")
         tracker.log_checkpoint(final_path, args.num_epochs)
     tracker.close()
     accelerator.end_training()
@@ -691,6 +722,9 @@ if __name__ == "__main__":
     parser.add_argument('--save_interval', type=int, default=10)
     parser.add_argument('--save_dir', type=str, default='models')
     parser.add_argument('--output_dir', type=str, default='outputs')
+    parser.add_argument('--grad_comm', type=str, default='bf16',
+                        choices=['bf16', 'fp32'],
+                        help='DDP gradient all-reduce precision')
     parser.add_argument('--run_name', type=str, default='',
                         help='MLflow run name; empty = no tracking')
     parser.add_argument('--mlflow_uri', type=str, default=DEFAULT_URI,
