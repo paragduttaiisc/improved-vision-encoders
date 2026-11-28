@@ -146,7 +146,7 @@ def main(args: argparse.Namespace) -> None:
 
 
 if __name__ == "__main__":
-    p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    p = argparse.ArgumentParser(description=(__doc__ or "").split("\n")[0])
     p.add_argument("--ckpt", action="append", required=True,
                    help="checkpoint dir (or model.safetensors); repeatable")
     p.add_argument("--data_dir", default="data/imagenet-540k-1k")
